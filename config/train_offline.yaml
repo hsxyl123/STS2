@@ -1,0 +1,59 @@
+
+runtime:
+  task: "Train policy from trajectories"
+  mode: "train_offline"
+  max_steps: 0
+  log_level: "INFO"
+  stop_on_failures: 0
+  max_memory_records: 500
+  dry_run: true
+  action_delay: 0.0
+  startup_delay_seconds: 0
+  enable_preflight: false
+  preflight_fail_on_warning: false
+  enable_gui_health_check: false
+  gui_health_capture_count: 0
+  pause_on_repeated_observe_failures: false
+  max_observe_failures: 0
+
+model:
+  provider: "mock"
+  name: "demo-model"
+  base_url: "https://api.openai.com/v1"
+  api_key_env: "OPENAI_API_KEY"
+  temperature: 0.2
+  max_tokens: 512
+
+environment:
+  name: "offline-training"
+  window_name: ""
+  capture_mode: "screen"
+  capture_bbox: null
+  bring_window_to_front: false
+  force_scene: null
+
+visualization:
+  enabled: false
+  refresh_interval_ms: 300
+
+paths:
+  run_logs: "logs/run_logs"
+  action_logs: "logs/action_logs"
+  states: "data/states"
+  actions: "data/actions"
+  feedback: "data/feedback"
+  skills: "data/skills"
+  screenshots_current: "screenshots/current"
+  screenshots_history: "screenshots/history"
+  trajectories: "data/trajectories"
+  models: "data/models"
+  policy_model: "data/models/policy_model.json"
+
+scene_match:
+  enabled: false
+  config_file: "config/scene_match.yaml"
+  templates_root: "pic/scene_templates"
+  cache_dir: "data/template_cache"
+  hash_method: "dhash"
+  min_scene_score: 0.76
+  min_margin: 0.05
