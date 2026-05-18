@@ -33,6 +33,7 @@ class Hand:
         self.move_duration = float(self.runtime.get("move_duration", 0.08))
         self.click_interval = float(self.runtime.get("click_interval", 0.05))
         self.post_action_wait = float(self.runtime.get("post_action_wait", 0.35))
+        self.scene_post_wait = self.runtime.get("scene_post_wait", {})
 
         self.paths = self._init_paths()
         self._enable_windows_dpi_awareness()
@@ -114,6 +115,12 @@ class Hand:
         before_scene = state_data.get("scene_type", "unknown")
         execution_plan = action_data.get("execution_plan", []) or []
 
+        # 根据当前场景选择等待时间
+        current_wait = self.post_action_wait
+        if before_scene in self.scene_post_wait:
+            current_wait = float(self.scene_post_wait[before_scene])
+            logging.info(f"当前场景 {before_scene}，使用场景特定等待时间: {current_wait}秒")
+
         click_positions: List[List[int]] = []
         execute_status = "success"
         error_message = ""
@@ -121,11 +128,13 @@ class Hand:
         after_scene = before_scene
 
         try:
-            for item in execution_plan:
+            for idx, item in enumerate(execution_plan):
                 position = self._execute_one(item, state_data)
                 if position is not None:
                     click_positions.append([position[0], position[1]])
-                time.sleep(self.post_action_wait)
+                # 如果是最后一个操作，使用场景特定的等待时间
+                wait_time = current_wait if idx == len(execution_plan) - 1 else self.post_action_wait
+                time.sleep(wait_time)
         except Exception as exc:
             execute_status = "failed"
             error_message = str(exc)

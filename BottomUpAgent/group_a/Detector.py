@@ -75,6 +75,9 @@ class Detector:
         self.scene_match_enabled = bool(self.scene_match_cfg.get("enabled", True))
         self.scene_matcher = self._build_scene_matcher()
         self.scene_flow_guard = self._build_scene_flow_guard()
+        self.continue_button_template = self._load_continue_button_template(
+            "pic/button_templates/blessing_choice/continue_right/001.png"
+        )
 
         logging.info(
             "Detector 初始化完成，capture_bbox=%s, force_scene=%s, scene_match_enabled=%s",
@@ -91,6 +94,25 @@ class Detector:
             return SceneFlowGuard(self.runtime_context)
         except Exception as exc:
             logging.warning("SceneFlowGuard 初始化失败，将不启用流程修正: %s", exc)
+            return None
+
+    def _load_continue_button_template(self, rel_path: str) -> Optional[np.ndarray]:
+        template_path = self.project_root / rel_path
+        if not template_path.exists():
+            logging.warning("继续按钮模板不存在: %s", template_path)
+            return None
+        try:
+            import cv2
+            img = cv2.imread(str(template_path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                logging.warning("继续按钮模板读取失败: %s", template_path)
+                return None
+            return img
+        except ImportError:
+            logging.warning("cv2 未安装，继续按钮模板匹配不可用")
+            return None
+        except Exception as exc:
+            logging.warning("加载继续按钮模板失败: %s", exc)
             return None
 
     def detect(self, screen_image: Union[str, Image.Image]) -> Dict[str, Any]:
@@ -383,7 +405,10 @@ class Detector:
                     continue_button=rois["continue_button"],
             ):
                 payload["continue_bbox"] = rois["continue_button"]
-            else:
+                payload["detected_buttons"].append(
+                    {"name": "continue", "bbox": rois["continue_button"], "confidence": 0.90}
+                )
+            elif self._has_blessing_options(image, rois["blessing_option_panel"]):
                 payload["reward_options"] = self._detect_blessing_options(rois["blessing_option_panel"])
             payload["back_button_bbox"] = rois["back_button"]
 
@@ -549,6 +574,14 @@ class Detector:
         ]
         return [{"id": f"choice_{idx}", "name": f"choice_{idx}", "bbox": bbox, "confidence": 0.72 if idx == 1 else 0.65} for idx, bbox in enumerate(boxes, start=1)]
 
+    def _has_blessing_options(self, image: Image.Image, panel: List[int]) -> bool:
+        crop = self._crop_abs(image, panel).convert("RGB")
+        arr = np.asarray(crop, dtype=np.uint8)
+        if arr.size == 0:
+            return False
+        std = float(arr.std())
+        return std > 30.0
+
     def _detect_blessing_options(self, panel: List[int]) -> List[Dict[str, Any]]:
         x1, y1, x2, y2 = panel
         w = max(1, x2 - x1)
@@ -564,23 +597,46 @@ class Detector:
         ]
 
     def _is_blessing_continue_state(self, image: Image.Image, option_panel: List[int], continue_button: List[int]) -> bool:
-        options = self._detect_blessing_options(option_panel)
-        if not options:
-            return True
+        if self.continue_button_template is not None:
+            try:
+                import cv2
+                img_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+                img_gray = cv2.cvtColor(img_arr, cv2.COLOR_RGB2GRAY)
+                template = self.continue_button_template
+                th, tw = template.shape[:2]
+                ih, iw = img_gray.shape[:2]
+                if th > ih or tw > iw:
+                    return False
+                result = cv2.matchTemplate(img_gray, template, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, max_loc = cv2.minMaxLoc(result)
+                logging.info("继续按钮模板匹配分数: %.4f (阈值=0.65), 位置: %s", max_val, max_loc)
+                if max_val >= 0.65:
+                    return True
+                scales = [0.85, 0.90, 0.95, 1.05, 1.10, 1.15]
+                for s in scales:
+                    new_w = int(tw * s)
+                    new_h = int(th * s)
+                    if new_w > iw or new_h > ih or new_w < 1 or new_h < 1:
+                        continue
+                    resized = cv2.resize(template, (new_w, new_h), interpolation=cv2.INTER_AREA)
+                    result = cv2.matchTemplate(img_gray, resized, cv2.TM_CCOEFF_NORMED)
+                    _, val, _, _ = cv2.minMaxLoc(result)
+                    logging.info("  缩放 %.2fx 匹配分数: %.4f", s, val)
+                    if val > max_val:
+                        max_val = val
+                    if max_val >= 0.65:
+                        return True
+                return False
+            except ImportError:
+                pass
+            except Exception as exc:
+                logging.warning("继续按钮模板匹配异常: %s", exc)
 
-        option_contrast = 0.0
-        valid = 0
-        for option in options:
-            bbox = option.get("bbox")
-            if not bbox:
-                continue
-            option_contrast += self._contrast(image, bbox)
-            valid += 1
-        avg_option_contrast = option_contrast / max(1, valid)
-        continue_contrast = self._contrast(image, continue_button)
-        continue_gold = self._gold_ratio(image, continue_button)
-
-        return avg_option_contrast < 12.0 and (continue_contrast > 8.0 or continue_gold > 0.01)
+        crop = self._crop_abs(image, continue_button).convert("RGB")
+        arr = np.asarray(crop, dtype=np.uint8)
+        if arr.size == 0:
+            return False
+        return float(arr.std()) > 15.0
 
     def _detect_card_reward_options(self, panel: List[int]) -> List[Dict[str, Any]]:
         x1, y1, x2, y2 = panel
@@ -671,7 +727,7 @@ class Detector:
             "single_daily_card": box(0.41, 0.18, 0.61, 0.86),
             "single_custom_card": box(0.63, 0.18, 0.84, 0.86),
             "back_button": box(0.00, 0.70, 0.10, 0.93),
-            "continue_button": box(0.08, 0.92, 0.28, 0.995),
+            "continue_button": box(0.2437, 0.8806, 0.7633, 0.9639),
             "right_arrow_button": box(0.90, 0.68, 0.99, 0.92),
             "center_modal_button": box(0.40, 0.78, 0.60, 0.92),
             "character_main_area": box(0.00, 0.00, 0.88, 0.90),

@@ -43,10 +43,10 @@ scenes:
     threshold: 0.76
     rois:
       - name: text_bar
-        bbox_rel: [0.28, 0.52, 0.74, 0.63]
+        bbox_rel: [0.2867, 0.6167, 0.6945, 0.6833]
         weight: 0.30
       - name: options
-        bbox_rel: [0.17, 0.42, 0.83, 0.90]
+        bbox_rel: [0.2414, 0.6889, 0.7672, 0.9694]
         weight: 0.70
 
   map:

@@ -183,6 +183,8 @@ class Eye:
             "character_options": list(detected_regions.get("character_options", [])),
             "selected_character": detected_regions.get("selected_character"),
             "available_buttons": list(detected_regions.get("detected_buttons", [])),
+            "continue_bbox": detected_regions.get("continue_bbox"),
+            "back_button_bbox": detected_regions.get("back_button_bbox"),
             "screen_image": screen_image,
             "detected_regions": detected_regions,
             "timestamp": now_str(),

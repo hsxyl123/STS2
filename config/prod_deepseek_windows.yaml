@@ -7,6 +7,11 @@ runtime:
   max_memory_records: 500
   dry_run: false
   action_delay: 0.2
+  post_action_wait: 0.35  # 普通场景的默认等待时间
+  # 场景特定的等待时间（场景名 -> 等待秒数）
+  scene_post_wait:
+    character_select: 3.0  # 角色选择后等3秒
+    blessing_choice: 0.85  # 祝福选择后等0.85秒
   startup_delay_seconds: 3
   enable_preflight: true
   preflight_fail_on_warning: false
