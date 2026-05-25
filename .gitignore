@@ -10,11 +10,13 @@ __pycache__/
 dist/
 build/
 *.whl
+.eggs/
 
 # Virtual environments
 venv/
 env/
 .env
+.venv/
 
 # IDE
 .idea/
@@ -22,22 +24,69 @@ env/
 *.swp
 *.swo
 *~
+*.iml
 
-# Logs and data
+# Logs and runtime data
 logs/
 *.log
+run_logs/
+action_logs/
+
+# Data directories (generated at runtime)
 data/states/
 data/actions/
 data/feedback/
 data/skills/
-screenshots/
+data/template_cache/
+data/sam_visual/
 
-# OS
+# Screenshots
+screenshots/current/
+screenshots/history/
+
+# Model weights (large files, download separately)
+weights/
+*.pth
+*.pt
+*.bin
+*.onnx
+*.safetensors
+
+# Sensitive configuration (may contain API keys)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# OS files
 .DS_Store
 Thumbs.db
 desktop.ini
+ehthumbs.db
 
-# Project specific
-data/template_cache/
+# Database
 *.db
 *.sqlite
+*.sqlite3
+
+# Jupyter
+.ipynb_checkpoints/
+
+# pytest
+.pytest_cache/
+.coverage
+htmlcov/
+
+# mypy
+.mypy_cache/
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+
+# Debug files
+debug_*.py
