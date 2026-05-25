@@ -61,3 +61,17 @@ scene_match:
   hash_method: "dhash"
   min_scene_score: 0.76
   min_margin: 0.05
+
+detector:
+  sam_enabled: true
+  clip_enabled: true
+  sam_weights: "weights/sam_vit_b_01ec64.pth"
+  sam_type: "vit_b"
+  sam_points_per_side: 32
+  sam_pred_iou_thresh: 0.9
+  sam_stability_score_thresh: 0.92
+  sam_min_mask_region_area: 100
+  clip_model: "ViT-B/32"
+  clip_use_gpu: true
+  area_threshold: 0.03
+  hash_dedup: true

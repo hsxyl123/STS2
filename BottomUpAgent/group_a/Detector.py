@@ -79,11 +79,28 @@ class Detector:
             "pic/button_templates/blessing_choice/continue_right/001.png"
         )
 
+        self.detector_cfg = dict(config.get("detector", {}) or {})
+        self.sam_enabled = bool(self.detector_cfg.get("sam_enabled", False))
+        self.clip_enabled = bool(self.detector_cfg.get("clip_enabled", False))
+        self.sam_box_predictor = None
+        self.clip_model = None
+        self._prev_objects: List[Dict[str, Any]] = []
+        self._state_feature: Optional[np.ndarray] = None
+        self._continue_template_feature: Optional[np.ndarray] = None
+
+        if self.sam_enabled:
+            self.sam_box_predictor = self._build_sam()
+        if self.clip_enabled:
+            self.clip_model = self._build_clip()
+            self._continue_template_feature = self._build_continue_template_feature()
+
         logging.info(
-            "Detector 初始化完成，capture_bbox=%s, force_scene=%s, scene_match_enabled=%s",
+            "Detector 初始化完成，capture_bbox=%s, force_scene=%s, scene_match_enabled=%s, sam_enabled=%s, clip_enabled=%s",
             self.capture_bbox,
             self.force_scene,
             self.scene_match_enabled,
+            self.sam_enabled,
+            self.clip_enabled,
         )
 
     def _build_scene_flow_guard(self):
@@ -163,7 +180,22 @@ class Detector:
             scene_hint = flow_result.get("scene_hint", scene_hint)
             scene_variant = flow_result.get("scene_variant", scene_variant)
 
-        payload = self._detect_scene_specific_payload(image, rois, scene_hint)
+        clip_feature: Optional[np.ndarray] = None
+        state_changed = False
+
+        payload = self._detect_scene_specific_payload(image, rois, scene_hint, img_width=width, img_height=height)
+
+        if self.clip_model is not None:
+            img_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            clip_feature = self.clip_model.encode_image(img_arr)
+            payload["clip_feature_dim"] = int(clip_feature.shape[-1])
+            if self._state_feature is not None:
+                sim = float(np.dot(clip_feature.flatten(), self._state_feature.flatten()))
+                state_changed = sim < 0.95
+                payload["state_similarity"] = sim
+                payload["state_changed"] = state_changed
+            self._state_feature = clip_feature
+
         player = self._estimate_player_status(scene_hint=scene_hint, image=image, rois=rois, payload=payload)
 
         result: Dict[str, Any] = {
@@ -206,6 +238,10 @@ class Detector:
             "detected_enemies": payload.get("detected_enemies", []),
             "map_options": payload.get("map_options", []),
             "reward_options": payload.get("reward_options", []),
+            "sam_objects": payload.get("sam_objects", []),
+            "clip_feature_dim": payload.get("clip_feature_dim"),
+            "state_similarity": payload.get("state_similarity"),
+            "state_changed": payload.get("state_changed", False),
             "player": player,
             "floor_hint": payload.get("floor_hint"),
         }
@@ -224,6 +260,65 @@ class Detector:
             return SceneMatcher(self.config)
         except Exception as exc:
             logging.warning("SceneMatcher 初始化失败，将只使用旧启发式分类: %s", exc)
+            return None
+
+    def _build_sam(self):
+        try:
+            import torch
+            from segment_anything import SamPredictor, sam_model_registry
+        except ImportError as exc:
+            logging.warning("segment_anything 或 torch 未安装，SAM 分割不可用: %s", exc)
+            return None
+        sam_type = self.detector_cfg.get("sam_type", "vit_b")
+        sam_weights = self.detector_cfg.get("sam_weights", "weights/sam_vit_b_01ec64.pth")
+        weights_path = self.project_root / sam_weights
+        if not weights_path.exists():
+            logging.warning("SAM 权重文件不存在: %s", weights_path)
+            return None
+        try:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            sam = sam_model_registry[sam_type](checkpoint=str(weights_path))
+            sam = sam.to(device)
+            box_predictor = SamPredictor(sam)
+            logging.info("SAM 初始化完成 (ROI-only), type=%s, device=%s", sam_type, device)
+            return box_predictor
+        except Exception as exc:
+            logging.warning("SAM 初始化失败: %s", exc)
+            return None
+
+    def _build_clip(self):
+        try:
+            from BottomUpAgent.group_a.CLIP import CLIPModel
+        except Exception:
+            try:
+                from CLIP import CLIPModel
+            except Exception as exc:
+                logging.warning("CLIPModel 导入失败: %s", exc)
+                return None
+        try:
+            clip_model_name = self.detector_cfg.get("clip_model", "ViT-B/32")
+            use_gpu = bool(self.detector_cfg.get("clip_use_gpu", True))
+            model = CLIPModel(model_name=clip_model_name, use_gpu=use_gpu)
+            return model
+        except Exception as exc:
+            logging.warning("CLIP 初始化失败: %s", exc)
+            return None
+
+    def _build_continue_template_feature(self) -> Optional[np.ndarray]:
+        if self.clip_model is None:
+            return None
+        template_path = self.project_root / "pic/button_templates/blessing_choice/continue_right/001.png"
+        if not template_path.exists():
+            logging.warning("continue 按钮模板图片不存在: %s", template_path)
+            return None
+        try:
+            template_img = Image.open(str(template_path)).convert("RGB")
+            template_arr = np.asarray(template_img, dtype=np.uint8)
+            feat = self.clip_model.encode_image(template_arr)
+            logging.info("continue 按钮模板 CLIP 特征已预计算, shape=%s", feat.shape)
+            return feat
+        except Exception as exc:
+            logging.warning("continue 按钮模板 CLIP 特征计算失败: %s", exc)
             return None
 
     def _match_scene(self, image: Image.Image) -> Dict[str, Any]:
@@ -365,7 +460,7 @@ class Detector:
 
         return scores
 
-    def _detect_scene_specific_payload(self, image: Image.Image, rois: Dict[str, List[int]], scene_hint: str) -> Dict[
+    def _detect_scene_specific_payload(self, image: Image.Image, rois: Dict[str, List[int]], scene_hint: str, img_width: int = 0, img_height: int = 0) -> Dict[
         str, Any]:
         title_menu_options = self._detect_menu_options(rois) if scene_hint == "title_main" else []
         payload: Dict[str, Any] = {
@@ -403,13 +498,23 @@ class Detector:
                     image=image,
                     option_panel=rois["blessing_option_panel"],
                     continue_button=rois["continue_button"],
+                    width=img_width,
+                    height=img_height,
             ):
                 payload["continue_bbox"] = rois["continue_button"]
                 payload["detected_buttons"].append(
                     {"name": "continue", "bbox": rois["continue_button"], "confidence": 0.90}
                 )
             elif self._has_blessing_options(image, rois["blessing_option_panel"]):
-                payload["reward_options"] = self._detect_blessing_options(rois["blessing_option_panel"])
+                if self.sam_box_predictor is not None:
+                    img_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+                    sam_options = self._sam_segment_blessing_options(img_arr, rois["blessing_option_panel"])
+                    if sam_options:
+                        payload["reward_options"] = sam_options
+                    else:
+                        payload["reward_options"] = self._detect_blessing_options(rois["blessing_option_panel"])
+                else:
+                    payload["reward_options"] = self._detect_blessing_options(rois["blessing_option_panel"])
             payload["back_button_bbox"] = rois["back_button"]
 
         elif scene_hint == "map":
@@ -596,7 +701,41 @@ class Detector:
             for idx, bbox in enumerate(rows, start=1)
         ]
 
-    def _is_blessing_continue_state(self, image: Image.Image, option_panel: List[int], continue_button: List[int]) -> bool:
+    def _is_blessing_continue_state(self, image: Image.Image, option_panel: List[int], continue_button: List[int], width: int = 0, height: int = 0) -> bool:
+        img_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+
+        if self.sam_box_predictor is not None:
+            logging.info("使用 ROI 引导 SAM 分割判断祝福/继续状态")
+            continue_obj = self._sam_segment_continue_button(img_arr, continue_button)
+            blessing_objs = self._sam_segment_blessing_options(img_arr, option_panel)
+            has_continue = continue_obj is not None and continue_obj.get("confidence", 0) > 0.5
+            has_blessing = len(blessing_objs) > 0 and any(b.get("confidence", 0) > 0.5 for b in blessing_objs)
+            logging.info(
+                "  ROI-SAM 判定: continue=%s (conf=%.2f), blessing=%d (max_conf=%.2f)",
+                has_continue, continue_obj.get("confidence", 0) if continue_obj else 0,
+                len(blessing_objs), max((b.get("confidence", 0) for b in blessing_objs), default=0),
+            )
+            if has_continue and not has_blessing:
+                logging.info("ROI-SAM 判定继续状态: continue有效且无祝福选项")
+                return True
+            if not has_continue and has_blessing:
+                logging.info("ROI-SAM 判定祝福选择状态: 有祝福选项且无continue")
+                return False
+            if has_continue and has_blessing:
+                logging.info("ROI-SAM 同时检测到continue和blessing, 使用CLIP图像匹配辅助判断")
+                if self.clip_model is not None and self._continue_template_feature is not None:
+                    cx1, cy1, cx2, cy2 = continue_obj["bbox"]
+                    continue_crop = img_arr[cy1:cy2, cx1:cx2]
+                    if continue_crop.size > 0:
+                        continue_feat = self.clip_model.encode_image(continue_crop)
+                        sim = float(np.dot(continue_feat.flatten(), self._continue_template_feature.flatten()))
+                        logging.info("CLIP 图像匹配相似度: %.4f (阈值=0.70)", sim)
+                        if sim > 0.70:
+                            logging.info("CLIP 图像匹配确认continue按钮有效, 判定为继续状态")
+                            return True
+                logging.info("ROI-SAM+CLIP 无法确认continue按钮, 判定为祝福选择状态")
+                return False
+
         if self.continue_button_template is not None:
             try:
                 import cv2
@@ -817,3 +956,429 @@ class Detector:
                 json.dump(result, f, ensure_ascii=False, indent=2)
         except Exception as exc:
             logging.warning("保存 Detector 调试结果失败: %s", exc)
+
+    def _extract_objects(self, image: np.ndarray) -> List[Dict[str, Any]]:
+        if self.sam_predictor is None:
+            return []
+        try:
+            masks = self.sam_predictor.generate(image)
+        except Exception as exc:
+            logging.warning("SAM 分割失败: %s", exc)
+            return []
+        h, w = image.shape[:2]
+        total_area = float(h * w)
+        area_threshold = float(self.detector_cfg.get("area_threshold", 0.03))
+        min_area = total_area * area_threshold
+        objects: List[Dict[str, Any]] = []
+        for m in masks:
+            bbox = m.get("bbox")
+            if bbox is None:
+                continue
+            bx, by, bw, bh = [int(v) for v in bbox]
+            x1, y1, x2, y2 = bx, by, bx + bw, by + bh
+            area = float(m.get("area", 0))
+            if area < min_area:
+                continue
+            obj = {
+                "bbox": [x1, y1, x2, y2],
+                "area": area,
+                "area_ratio": round(area / total_area, 4),
+                "centroid": [int((x1 + x2) / 2), int((y1 + y2) / 2)],
+                "stability_score": float(m.get("stability_score", 0.0)),
+                "predicted_iou": float(m.get("predicted_iou", 0.0)),
+            }
+            if self.clip_model is not None:
+                try:
+                    crop = image[y1:y2, x1:x2]
+                    if crop.size > 0:
+                        feat = self.clip_model.encode_image(crop)
+                        obj["clip_feature_dim"] = int(feat.shape[-1])
+                except Exception:
+                    pass
+            obj["avg_hash"] = self._average_hash(image, [x1, y1, x2, y2])
+            objects.append(obj)
+        objects = self._deduplicate_objects(objects)
+        self._prev_objects = objects
+        logging.info("SAM 分割完成, 检测到 %d 个对象 (过滤后)", len(objects))
+        for i, obj in enumerate(objects):
+            x1, y1, x2, y2 = obj["bbox"]
+            cy = (y1 + y2) / 2 / max(h, 1)
+            cx = (x1 + x2) / 2 / max(w, 1)
+            logging.info(
+                "  SAM[%d] bbox=[%d,%d,%d,%d] cy=%.3f cx=%.3f area_ratio=%.4f stability=%.2f",
+                i, x1, y1, x2, y2, cy, cx, obj.get("area_ratio", 0), obj.get("stability_score", 0),
+            )
+        return objects
+
+    def _average_hash(self, image: np.ndarray, bbox: List[int], hash_size: int = 8) -> Optional[str]:
+        try:
+            import cv2
+        except ImportError:
+            return None
+        x1, y1, x2, y2 = bbox
+        crop = image[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        resized = cv2.resize(crop, (hash_size, hash_size), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(resized, cv2.COLOR_RGB2GRAY)
+        mean_val = gray.mean()
+        bits = (gray > mean_val).flatten()
+        return "".join(["1" if b else "0" for b in bits])
+
+    def _hamming_distance(self, h1: Optional[str], h2: Optional[str]) -> int:
+        if h1 is None or h2 is None or len(h1) != len(h2):
+            return 999
+        return sum(c1 != c2 for c1, c2 in zip(h1, h2))
+
+    def _deduplicate_objects(self, objects: List[Dict[str, Any]], hash_threshold: int = 8) -> List[Dict[str, Any]]:
+        if not objects:
+            return objects
+        deduped: List[Dict[str, Any]] = []
+        for obj in objects:
+            is_dup = False
+            for existing in deduped:
+                if self._hamming_distance(obj.get("avg_hash"), existing.get("avg_hash")) < hash_threshold:
+                    if obj.get("area", 0) > existing.get("area", 0):
+                        deduped.remove(existing)
+                        deduped.append(obj)
+                    is_dup = True
+                    break
+            if not is_dup:
+                deduped.append(obj)
+        return deduped
+
+    def _merge_sam_to_payload(
+        self,
+        payload: Dict[str, Any],
+        sam_objects: List[Dict[str, Any]],
+        scene_hint: str,
+        width: int,
+        height: int,
+    ) -> Dict[str, Any]:
+        if not sam_objects:
+            return payload
+
+        sam_buttons = self._find_buttons_in_sam(sam_objects, scene_hint, width, height)
+        if sam_buttons:
+            existing_names = {b.get("name") for b in payload.get("detected_buttons", [])}
+            for btn in sam_buttons:
+                if btn.get("name") not in existing_names:
+                    payload["detected_buttons"].append(btn)
+                    existing_names.add(btn.get("name"))
+
+        if scene_hint == "blessing_choice":
+            is_continue = bool(payload.get("continue_bbox")) or any(
+                b.get("name") == "continue" for b in payload.get("detected_buttons", [])
+            )
+            if is_continue:
+                continue_obj = self._find_continue_button_in_sam(sam_objects, width, height)
+                if continue_obj:
+                    payload["continue_bbox"] = continue_obj["bbox"]
+                    if not any(b.get("name") == "continue" for b in payload.get("detected_buttons", [])):
+                        payload["detected_buttons"].append({
+                            "name": "continue",
+                            "bbox": continue_obj["bbox"],
+                            "confidence": round(continue_obj.get("stability_score", 0.5), 2),
+                            "source": "sam",
+                        })
+            else:
+                blessing_objs = self._find_blessing_options_in_sam(sam_objects, width, height)
+                if blessing_objs and not payload.get("reward_options"):
+                    payload["reward_options"] = blessing_objs
+                continue_obj = self._find_continue_button_in_sam(sam_objects, width, height)
+                if continue_obj:
+                    payload["continue_bbox"] = continue_obj["bbox"]
+                    if not any(b.get("name") == "continue" for b in payload.get("detected_buttons", [])):
+                        payload["detected_buttons"].append({
+                            "name": "continue",
+                            "bbox": continue_obj["bbox"],
+                            "confidence": round(continue_obj.get("stability_score", 0.5), 2),
+                            "source": "sam",
+                        })
+
+        elif scene_hint == "battle":
+            card_objs = self._find_cards_in_sam(sam_objects, width, height)
+            if card_objs and not payload.get("detected_cards"):
+                payload["detected_cards"] = card_objs
+            enemy_objs = self._find_enemies_in_sam(sam_objects, width, height)
+            if enemy_objs and not payload.get("detected_enemies"):
+                payload["detected_enemies"] = enemy_objs
+
+        elif scene_hint == "map":
+            map_objs = self._find_map_nodes_in_sam(sam_objects, width, height)
+            if map_objs and not payload.get("map_options"):
+                payload["map_options"] = map_objs
+
+        return payload
+
+    def _find_buttons_in_sam(
+        self, objects: List[Dict[str, Any]], scene_hint: str, width: int, height: int,
+    ) -> List[Dict[str, Any]]:
+        buttons: List[Dict[str, Any]] = []
+        for obj in objects:
+            x1, y1, x2, y2 = obj["bbox"]
+            cy = (y1 + y2) / 2 / height
+            cx = (x1 + x2) / 2 / width
+            area_ratio = obj.get("area_ratio", 0)
+            if cy > 0.85 and 0.15 < cx < 0.85 and 0.01 < area_ratio < 0.08:
+                buttons.append({
+                    "name": "continue",
+                    "bbox": obj["bbox"],
+                    "centroid": obj["centroid"],
+                    "confidence": round(obj.get("stability_score", 0.5), 2),
+                    "source": "sam",
+                })
+            elif cy > 0.75 and cx < 0.10 and area_ratio < 0.03:
+                buttons.append({
+                    "name": "back",
+                    "bbox": obj["bbox"],
+                    "centroid": obj["centroid"],
+                    "confidence": round(obj.get("stability_score", 0.5), 2),
+                    "source": "sam",
+                })
+            elif cy > 0.70 and cx > 0.84 and area_ratio < 0.05:
+                buttons.append({
+                    "name": "end_turn",
+                    "bbox": obj["bbox"],
+                    "centroid": obj["centroid"],
+                    "confidence": round(obj.get("stability_score", 0.5), 2),
+                    "source": "sam",
+                })
+        return buttons
+
+    def _sam_segment_in_roi(
+        self, image: np.ndarray, roi_bbox: List[int],
+    ) -> List[Dict[str, Any]]:
+        if self.sam_box_predictor is None:
+            return []
+        try:
+            import torch
+        except ImportError:
+            return []
+        x1, y1, x2, y2 = roi_bbox
+        h, w = image.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        if x2 <= x1 or y2 <= y1:
+            return []
+        self.sam_box_predictor.set_image(image)
+        box = np.array([x1, y1, x2, y2])
+        masks, scores, logits = self.sam_box_predictor.predict(
+            box=box,
+            multimask_output=True,
+        )
+        results: List[Dict[str, Any]] = []
+        total_area = float(h * w)
+        for i, (mask, score) in enumerate(zip(masks, scores)):
+            ys, xs = np.where(mask)
+            if len(xs) == 0:
+                continue
+            mx1, mx2 = int(xs.min()), int(xs.max())
+            my1, my2 = int(ys.min()), int(ys.max())
+            area = float(mask.sum())
+            results.append({
+                "bbox": [mx1, my1, mx2, my2],
+                "area": area,
+                "area_ratio": round(area / total_area, 4),
+                "centroid": [int((mx1 + mx2) / 2), int((my1 + my2) / 2)],
+                "stability_score": float(score),
+                "predicted_iou": float(score),
+                "mask": mask,
+            })
+        results.sort(key=lambda r: r["stability_score"], reverse=True)
+        return results
+
+    def _sam_segment_blessing_options(
+        self, image: np.ndarray, panel_roi: List[int],
+    ) -> List[Dict[str, Any]]:
+        if self.sam_box_predictor is None:
+            return []
+        x1, y1, x2, y2 = panel_roi
+        h, w = image.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        panel_h = y2 - y1
+        if panel_h <= 0 or x2 <= x1:
+            return []
+        row_h = panel_h / 3
+        options: List[Dict[str, Any]] = []
+        self.sam_box_predictor.set_image(image)
+        for idx in range(3):
+            ry1 = int(y1 + idx * row_h)
+            ry2 = int(y1 + (idx + 1) * row_h)
+            box = np.array([x1, ry1, x2, ry2])
+            masks, scores, _ = self.sam_box_predictor.predict(
+                box=box,
+                multimask_output=True,
+            )
+            best_idx = int(np.argmax(scores))
+            mask = masks[best_idx]
+            score = float(scores[best_idx])
+            ys, xs = np.where(mask)
+            if len(xs) == 0:
+                continue
+            mx1, mx2 = int(xs.min()), int(xs.max())
+            my1, my2 = int(ys.min()), int(ys.max())
+            area = float(mask.sum())
+            total_area = float(h * w)
+            options.append({
+                "id": f"blessing_{idx + 1}",
+                "name": f"blessing_{idx + 1}",
+                "index": idx,
+                "bbox": [mx1, my1, mx2, my2],
+                "centroid": [int((mx1 + mx2) / 2), int((my1 + my2) / 2)],
+                "confidence": round(score, 2),
+                "area_ratio": round(area / total_area, 4),
+                "source": "sam_box",
+            })
+            logging.info(
+                "  SAM-box blessing_%d: bbox=[%d,%d,%d,%d] score=%.3f",
+                idx + 1, mx1, my1, mx2, my2, score,
+            )
+        return options
+
+    def _sam_segment_continue_button(
+        self, image: np.ndarray, continue_roi: List[int],
+    ) -> Optional[Dict[str, Any]]:
+        if self.sam_box_predictor is None:
+            return None
+        try:
+            import torch
+        except ImportError:
+            return None
+        x1, y1, x2, y2 = continue_roi
+        h, w = image.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        self.sam_box_predictor.set_image(image)
+        box = np.array([x1, y1, x2, y2])
+        masks, scores, _ = self.sam_box_predictor.predict(
+            box=box,
+            multimask_output=True,
+        )
+        best_idx = int(np.argmax(scores))
+        mask = masks[best_idx]
+        score = float(scores[best_idx])
+        ys, xs = np.where(mask)
+        if len(xs) == 0:
+            return None
+        mx1, mx2 = int(xs.min()), int(xs.max())
+        my1, my2 = int(ys.min()), int(ys.max())
+        logging.info(
+            "  SAM-box continue: bbox=[%d,%d,%d,%d] score=%.3f",
+            mx1, my1, mx2, my2, score,
+        )
+        return {
+            "name": "continue",
+            "bbox": [mx1, my1, mx2, my2],
+            "centroid": [int((mx1 + mx2) / 2), int((my1 + my2) / 2)],
+            "confidence": round(score, 2),
+            "source": "sam_box",
+        }
+
+    def _find_blessing_options_in_sam(
+        self, objects: List[Dict[str, Any]], width: int, height: int,
+    ) -> List[Dict[str, Any]]:
+        options: List[Dict[str, Any]] = []
+        for obj in objects:
+            x1, y1, x2, y2 = obj["bbox"]
+            cy = (y1 + y2) / 2 / height
+            area_ratio = obj.get("area_ratio", 0)
+            if 0.35 < cy < 0.75 and 0.05 < area_ratio < 0.20:
+                logging.info("  SAM-blessing候选: bbox=[%d,%d,%d,%d] cy=%.3f area_ratio=%.4f", x1, y1, x2, y2, cy, area_ratio)
+                options.append({
+                    "name": f"blessing_{len(options) + 1}",
+                    "bbox": obj["bbox"],
+                    "centroid": obj["centroid"],
+                    "confidence": round(obj.get("stability_score", 0.5), 2),
+                    "source": "sam",
+                })
+        options.sort(key=lambda o: o["bbox"][0])
+        logging.info("  SAM-blessing: 找到 %d 个祝福选项", len(options))
+        return options
+
+    def _find_continue_button_in_sam(
+        self, objects: List[Dict[str, Any]], width: int, height: int,
+    ) -> Optional[Dict[str, Any]]:
+        best = None
+        best_score = 0.0
+        for obj in objects:
+            x1, y1, x2, y2 = obj["bbox"]
+            cy = (y1 + y2) / 2 / height
+            cx = (x1 + x2) / 2 / width
+            area_ratio = obj.get("area_ratio", 0)
+            if cy > 0.85 and 0.20 < cx < 0.80 and 0.01 < area_ratio < 0.10:
+                score = obj.get("stability_score", 0.5) * obj.get("predicted_iou", 0.5)
+                logging.info("  SAM-continue候选: bbox=[%d,%d,%d,%d] cy=%.3f cx=%.3f area_ratio=%.4f score=%.3f", x1, y1, x2, y2, cy, cx, area_ratio, score)
+                if score > best_score:
+                    best_score = score
+                    best = obj
+        if best:
+            logging.info("  SAM-continue选中: bbox=%s score=%.3f", best["bbox"], best_score)
+        else:
+            logging.info("  SAM-continue: 未找到符合条件的对象 (需要cy>0.85, 0.20<cx<0.80, 0.01<area<0.10)")
+        return best
+
+    def _find_cards_in_sam(
+        self, objects: List[Dict[str, Any]], width: int, height: int,
+    ) -> List[Dict[str, Any]]:
+        cards: List[Dict[str, Any]] = []
+        for obj in objects:
+            x1, y1, x2, y2 = obj["bbox"]
+            cy = (y1 + y2) / 2 / height
+            area_ratio = obj.get("area_ratio", 0)
+            if cy > 0.75 and 0.005 < area_ratio < 0.06:
+                template = self.CARD_TEMPLATES[len(cards) % len(self.CARD_TEMPLATES)]
+                cards.append({
+                    "name": template["name"],
+                    "bbox": obj["bbox"],
+                    "centroid": obj["centroid"],
+                    "cost": template["cost"],
+                    "type": template["type"],
+                    "confidence": round(obj.get("stability_score", 0.5), 2),
+                    "source": "sam",
+                })
+        cards.sort(key=lambda c: c["bbox"][0])
+        return cards
+
+    def _find_enemies_in_sam(
+        self, objects: List[Dict[str, Any]], width: int, height: int,
+    ) -> List[Dict[str, Any]]:
+        enemies: List[Dict[str, Any]] = []
+        for obj in objects:
+            x1, y1, x2, y2 = obj["bbox"]
+            cy = (y1 + y2) / 2 / height
+            cx = (x1 + x2) / 2 / width
+            area_ratio = obj.get("area_ratio", 0)
+            if 0.10 < cy < 0.65 and cx > 0.40 and 0.03 < area_ratio < 0.25:
+                enemies.append({
+                    "id": f"enemy_{len(enemies) + 1}",
+                    "name": "Unknown Enemy",
+                    "bbox": obj["bbox"],
+                    "centroid": obj["centroid"],
+                    "hp": None,
+                    "intent": "unknown",
+                    "confidence": round(obj.get("stability_score", 0.5), 2),
+                    "source": "sam",
+                })
+        return enemies
+
+    def _find_map_nodes_in_sam(
+        self, objects: List[Dict[str, Any]], width: int, height: int,
+    ) -> List[Dict[str, Any]]:
+        nodes: List[Dict[str, Any]] = []
+        for obj in objects:
+            x1, y1, x2, y2 = obj["bbox"]
+            cy = (y1 + y2) / 2 / height
+            area_ratio = obj.get("area_ratio", 0)
+            if 0.08 < cy < 0.80 and 0.002 < area_ratio < 0.02:
+                nodes.append({
+                    "name": f"map_node_{len(nodes) + 1}",
+                    "bbox": obj["bbox"],
+                    "centroid": obj["centroid"],
+                    "confidence": round(obj.get("stability_score", 0.5), 2),
+                    "source": "sam",
+                })
+        return nodes

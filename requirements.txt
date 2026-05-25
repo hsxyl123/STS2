@@ -21,3 +21,10 @@ PyGetWindow>=0.0.9
 
 # Windows-specific helpers for real game automation
 pywin32>=306; platform_system == "Windows"
+
+# SAM + CLIP visual recognition system
+torch>=2.0.0
+torchvision>=0.15.0
+segment-anything>=1.0
+clip @ git+https://github.com/openai/CLIP.git
+scikit-learn>=0.24.0
